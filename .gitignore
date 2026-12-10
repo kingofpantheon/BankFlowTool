@@ -1,0 +1,27 @@
+﻿# ---- 真实数据：一律不入库 ----
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+
+# ---- 运行产物 ----
+*运行日志*.txt
+*运行日志_历史*.txt
+密码本_*.json
+脱敏映射_*.json
+*.vault
+
+# ---- 打包中间产物 ----
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+*.pyo
+
+# ---- 本机环境 ----
+.venv/
+venv/
+.env
+*.bak
+*.log
