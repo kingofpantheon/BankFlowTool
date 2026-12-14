@@ -45,7 +45,7 @@ import faulthandler
 import threading
 import traceback
 
-VERSION = "V2.1.3"
+VERSION = "V2.2.1"
 APP_NAME = "银行流水梳理工具"
 
 # 卡死判定：主线程超过这么多秒没有心跳，就把所有线程堆栈写进日志
@@ -972,6 +972,53 @@ def set_desens_batch(batch_id):
     DESENS_BATCH = batch_id or ""
 
 
+# ---------- V2.2.0：相同金额流水表 / 预设金额流水表 ----------
+SAME_AMOUNT_SHEET = False        # True = 生成「相同金额流水」工作表
+PRESET_AMOUNT_SHEET = False      # True = 生成「预设金额流水」工作表
+PRESET_AMOUNTS = []              # 预设金额列表（正数，按输入去重）
+
+
+def set_same_amount_sheet(flag):
+    global SAME_AMOUNT_SHEET
+    SAME_AMOUNT_SHEET = bool(flag)
+
+
+def set_preset_amount_sheet(flag):
+    global PRESET_AMOUNT_SHEET
+    PRESET_AMOUNT_SHEET = bool(flag)
+
+
+def parse_preset_amounts(text):
+    """把「388、588、998」「388,588」「388 588」解析成 [388.0, 588.0, 998.0]。
+
+    只认数字；空的、非数字的扔掉；取绝对值、保留两位小数、去重。
+    """
+    out = []
+    if text is None:
+        return out
+    for part in re.split(r"[，,、;；\s]+", str(text).strip()):
+        if not part:
+            continue
+        val = parse_amount(part)
+        if val is None:
+            continue
+        key = round(abs(val), 2)
+        if key == 0:
+            continue
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def set_preset_amounts(values):
+    """values 可以是用户输入的字符串，也可以是数值列表。"""
+    global PRESET_AMOUNTS
+    if isinstance(values, str):
+        PRESET_AMOUNTS = parse_preset_amounts(values)
+    else:
+        PRESET_AMOUNTS = [round(abs(float(v)), 2) for v in (values or []) if v]
+
+
 def _b64(s):
     """提示里可能有 ';' '=' 之类，塞进文件属性前先编码。"""
     try:
@@ -1603,8 +1650,9 @@ def make_sheet_title(base, suffix, existing_titles):
     return title
 
 def is_stat_sheet_name(sheet_name):
-    """判断是不是本工具生成的统计汇总表（重复处理时不能再当成数据表统计）。"""
-    return bool(re.search(r'对手方统计汇总(_\d+)?$', str(sheet_name or '')))
+    """判断是不是本工具生成的汇总/派生表（重复处理时不能再当成数据表统计）。"""
+    return bool(re.search(r'(?:对手方统计汇总|相同金额流水|预设金额流水)(?:_\d+)?$',
+                          str(sheet_name or '')))
 
 def _claimed_stat_titles(wb):
     """本轮已经生成的统计表名（同一个工作簿里，防止误删别的数据表刚生成的统计表）。"""
@@ -2001,7 +2049,7 @@ def find_blocks(ws, max_row, max_col, header_row):
 
 def process_block(ws, wb, block_start, block_end, block_idx, header_row, enable_sum, enable_internal_stats, collect_data,
                   manual_mode, user_amount_titles, user_counterparty_titles, user_counterparty_id_titles,
-                  enable_desensitize, desensitize_cols, enable_money_clean):
+                  enable_desensitize, desensitize_cols, enable_money_clean, amount_collector=None):
     max_col = ws.max_column
     if block_start > block_end:
         return []
@@ -2021,6 +2069,34 @@ def process_block(ws, wb, block_start, block_end, block_idx, header_row, enable_
             warn(f"{block_desc}：未找到金额列，已跳过该区块（不会进入统计表）")
             return []
         log(f"  自动识别金额列: {ws.cell(header_row, money_cols[0]).value}")
+
+    # V2.2.0：清理金额挪到最前 —— 「相同金额 / 预设金额流水」只要找到金额列
+    # 就该收集，不能因为没识别到对手方列就把这个区块整个跳过。
+    if enable_money_clean:
+        for col in money_cols:
+            for row in range(block_start, block_end + 1):
+                cell = ws.cell(row, col)
+                if cell.value is None:
+                    continue
+                cleaned = clean_money_cell(cell.value)
+                if cleaned is not None:
+                    cell.value = cleaned
+
+    if amount_collector is not None and (SAME_AMOUNT_SHEET or PRESET_AMOUNT_SHEET):
+        _acol = money_cols[0]
+        _header_snapshot = [ws.cell(header_row, c).value
+                            for c in range(1, max_col + 1)]
+        for _row in range(block_start, block_end + 1):
+            _val = parse_amount(ws.cell(_row, _acol).value)
+            if _val is None or _val == 0:
+                continue
+            amount_collector.append({
+                "amount": abs(_val),
+                "values": [ws.cell(_row, c).value for c in range(1, max_col + 1)],
+                "header": _header_snapshot,
+                "block_index": block_idx,
+                "row": _row,
+            })
 
     # 确定对手方ID列（先定 ID，名称列整列为空时可以拿它兜底）
     counterparty_id_col = None
@@ -2061,17 +2137,6 @@ def process_block(ws, wb, block_start, block_end, block_idx, header_row, enable_
                      f"改用「{ws.cell(header_row, counterparty_id_col).value}」显示对手方")
 
     direction_col = detect_direction_column_auto(ws, max_col, header_row)
-
-    # 清理金额
-    if enable_money_clean:
-        for col in money_cols:
-            for row in range(block_start, block_end + 1):
-                cell = ws.cell(row, col)
-                if cell.value is None:
-                    continue
-                cleaned = clean_money_cell(cell.value)
-                if cleaned is not None:
-                    cell.value = cleaned
 
     # 脱敏：V1.8.0 起只由 process_worksheet_multi 的 _mask_sheet_columns 统一执行一次。
     # 原来这里还有一段按列索引的 mask 循环，没有 _mask_already 守卫，
@@ -2263,6 +2328,89 @@ def write_stat_block(ws, start_row, title, name_stats, name_id_stats, totals=Non
 
 
 
+# V2.2.1：改成和「对手方统计汇总」一致的黄/绿/蓝三色循环
+AMOUNT_SHEET_FILLS = ["FFFF00", "92D050", "00B0F0"]
+
+
+def _write_amount_sheet(wb, sheet_name, suffix, rows, preset=None):
+    """写一张「相同金额流水」/「预设金额流水」工作表。
+
+    rows: [{'amount': 绝对值, 'values': [整行值], 'block_index': 区块, 'row': 原行号}]
+    preset: 不为 None 时只保留这些金额（按两位小数比对）。
+    """
+    if not rows:
+        return None
+    if preset is not None:
+        ps = {round(abs(float(x)), 2) for x in preset}
+        filtered = [r for r in rows if round(r.get("amount", 0), 2) in ps]
+        if not filtered:
+            warn(f"「{suffix}」：没有匹配到任何流水（预设金额 {sorted(ps)}），未生成该工作表")
+            return None
+        rows = filtered
+
+    preferred = make_sheet_title(sheet_name, suffix, [])
+    removed = remove_stale_stat_sheet(wb, preferred)
+    if removed:
+        log(f"  已覆盖上一次生成的工作表：{removed}")
+    title = make_sheet_title(sheet_name, suffix, wb.sheetnames)
+    out = wb.create_sheet(title)
+    _claimed_stat_titles(wb).add(title)
+
+    headers = rows[0].get("header") or []
+    ncol = max(len(headers), max((len(r.get("values") or []) for r in rows), default=0))
+    for c in range(1, ncol + 1):
+        val = headers[c - 1] if c - 1 < len(headers) else None
+        cell = out.cell(row=1, column=c, value=val)
+        cell.font = Font(bold=True)
+        cell.alignment = Alignment(horizontal="center")
+
+    ordered = sorted(rows, key=lambda r: (-round(r.get("amount", 0), 2),
+                                          r.get("block_index", 0), r.get("row", 0)))
+    cur_row = 2
+    last_amt = None
+    color_idx = -1
+    for r in ordered:
+        amt = round(r.get("amount", 0), 2)
+        if amt != last_amt:
+            color_idx += 1
+            last_amt = amt
+        color = AMOUNT_SHEET_FILLS[color_idx % len(AMOUNT_SHEET_FILLS)]
+        fill = PatternFill(start_color=color, end_color=color, fill_type="solid")
+        vals = r.get("values") or []
+        for c in range(1, ncol + 1):
+            v = vals[c - 1] if c - 1 < len(vals) else None
+            cell = out.cell(row=cur_row, column=c, value=v)
+            cell.fill = fill
+        cur_row += 1
+
+    for col in out.columns:
+        max_len = 0
+        col_letter = get_column_letter(col[0].column)
+        for cell in col:
+            if cell.value is not None:
+                max_len = max(max_len, len(str(cell.value)))
+        out.column_dimensions[col_letter].width = min(max_len + 2, 25)
+    try:
+        out.freeze_panes = "A2"
+    except Exception:
+        pass
+    log(f"已生成工作表「{title}」：{len(ordered)} 条流水，{color_idx + 1} 种金额")
+    return title
+
+
+def _write_amount_sheets(wb, sheet_name, rows):
+    if not rows:
+        return
+    if SAME_AMOUNT_SHEET:
+        _write_amount_sheet(wb, sheet_name, "相同金额流水", rows)
+    if PRESET_AMOUNT_SHEET:
+        if not PRESET_AMOUNTS:
+            warn("已勾选「生成预设金额流水表」，但没有填预设金额，跳过")
+        else:
+            _write_amount_sheet(wb, sheet_name, "预设金额流水", rows,
+                                preset=PRESET_AMOUNTS)
+
+
 def _sheet_segments(ws, max_col):
     """按整行空白把工作表切成若干段，返回 [(start_row, end_row), ...]。"""
     segs, cur = [], None
@@ -2441,10 +2589,12 @@ def process_worksheet_multi(ws, wb, sheet_name, enable_sum, enable_internal_stat
         return []
 
     all_collected = []
+    amount_rows = []
     for block_start, block_end, block_idx in reversed(blocks):
         data = process_block(ws, wb, block_start, block_end, block_idx, header_row, enable_sum, enable_internal_stats, collect_data,
                             manual_mode, user_amount_titles, user_counterparty_titles, user_counterparty_id_titles,
-                            enable_desensitize, desensitize_cols, enable_money_clean)
+                            enable_desensitize, desensitize_cols, enable_money_clean,
+                            amount_collector=amount_rows)
         all_collected.extend(data)
 
     if enable_internal_stats:
@@ -2490,6 +2640,9 @@ def process_worksheet_multi(ws, wb, sheet_name, enable_sum, enable_internal_stat
             else:
                 warn(f"工作表「{sheet_name}」没有收集到任何对手方明细，未生成对手方统计汇总表"
                      f"（常见原因：对手方名称列整列为空、金额列识别错误、表头行识别错误；可勾选“手动指定列”重试）")
+
+    if amount_rows and (SAME_AMOUNT_SHEET or PRESET_AMOUNT_SHEET):
+        _write_amount_sheets(wb, sheet_name, amount_rows)
 
     if collect_data:
         return [{'对手方名称': d['对手方名称'], '对手方ID': d['对手方ID'], 'inflow': d['inflow'],
@@ -2704,13 +2857,16 @@ def fix_files(file_paths, enable_sum, enable_internal_stats, enable_cross_summar
     # V1.8.7：互斥不只做在界面上，后端也强制一遍 ——
     # 走代码/命令行调用时不会有 GUI 帮你清零，金额列加密后要是还在算求和，数就成了密文的和。
     if enable_desensitize and (enable_sum or enable_internal_stats or enable_cross_summary
-                               or enable_money_clean or manual_mode):
-        log("脱敏模式：已忽略 求和/内部统计/跨文件汇总/金额清理/手动选列（与脱敏互斥）")
+                               or enable_money_clean or manual_mode
+                               or SAME_AMOUNT_SHEET or PRESET_AMOUNT_SHEET):
+        log("脱敏模式：已忽略 求和/内部统计/跨文件汇总/金额清理/手动选列/相同金额流水/预设金额流水（与脱敏互斥）")
         enable_sum = False
         enable_internal_stats = False
         enable_cross_summary = False
         enable_money_clean = False
         manual_mode = False
+        set_same_amount_sheet(False)
+        set_preset_amount_sheet(False)
     # V1.8.8：给这一批文件一个共同批次号（写进每个文件属性，代替原来的金库清单）
     set_desens_batch(datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
     # V2.0.0：两种模式共用一套内核
@@ -2741,6 +2897,8 @@ def fix_files(file_paths, enable_sum, enable_internal_stats, enable_cross_summar
     log(f"手动模式: {manual_mode}, 金额标题={user_amount_titles}, 对手方名称标题={user_counterparty_titles}, 对手方ID标题={user_counterparty_id_titles}")
     log(f"脱敏开关: {enable_desensitize}, 脱敏列标题={desensitize_titles}")
     log(f"金额清理开关: {enable_money_clean}")
+    log(f"相同金额流水表: {SAME_AMOUNT_SHEET}，预设金额流水表: {PRESET_AMOUNT_SHEET}，"
+        f"预设金额: {PRESET_AMOUNTS}")
     processed_paths = []
     failed = []
     all_collected = []
@@ -3505,6 +3663,9 @@ class App:
         self.enable_sum = BooleanVar(value=False)
         self.enable_internal_stats = BooleanVar(value=False)
         self.enable_cross_summary = BooleanVar(value=False)
+        self.enable_same_amount_sheet = BooleanVar(value=False)
+        self.enable_preset_amount_sheet = BooleanVar(value=False)
+        self.preset_amounts_text = tk.StringVar()
         self.manual_mode = BooleanVar(value=False)
         self.enable_desensitize = BooleanVar(value=False)
         self.per_file_salt = BooleanVar(value=False)
@@ -3563,6 +3724,27 @@ class App:
                                        variable=self.enable_cross_summary, bg="#f0f0f0",
                                        font=("微软雅黑", 10), command=self._sync_exclusive)
         self.cb_cross.grid(row=row, column=0, sticky="w", padx=10, pady=2)
+        row += 1
+
+        self.cb_same_amount = tk.Checkbutton(
+            options_frame, text="生成相同金额流水表（同金额挨在一起，金额降序，色块区分）",
+            variable=self.enable_same_amount_sheet, bg="#f0f0f0",
+            font=("微软雅黑", 10), command=self._sync_exclusive)
+        self.cb_same_amount.grid(row=row, column=0, sticky="w", padx=10, pady=2)
+        row += 1
+
+        self.preset_row = tk.Frame(options_frame, bg="#f0f0f0")
+        self.preset_row.grid(row=row, column=0, sticky="w", padx=10, pady=2)
+        self.cb_preset_amount = tk.Checkbutton(
+            self.preset_row, text="生成预设金额流水表，金额：",
+            variable=self.enable_preset_amount_sheet, bg="#f0f0f0",
+            font=("微软雅黑", 10), command=self._sync_exclusive)
+        self.cb_preset_amount.pack(side="left")
+        self.preset_entry = tk.Entry(self.preset_row, textvariable=self.preset_amounts_text,
+                                     width=24, font=("微软雅黑", 9))
+        self.preset_entry.pack(side="left", padx=(4, 4))
+        tk.Label(self.preset_row, text="（顿号/逗号分隔，如 388、588、998）",
+                 bg="#f0f0f0", font=("微软雅黑", 9)).pack(side="left")
         row += 1
 
         row += 1
@@ -3804,9 +3986,15 @@ class App:
             des = bool(self.enable_desensitize.get())
             money_vars = (self.enable_money_clean, self.enable_sum,
                           self.enable_internal_stats, self.enable_cross_summary,
-                          self.manual_mode)
+                          self.manual_mode,
+                          self.enable_same_amount_sheet, self.enable_preset_amount_sheet)
             money_cbs = (self.cb_money_clean, self.cb_sum, self.cb_stats,
-                         self.cb_cross, self.cb_manual)
+                         self.cb_cross, self.cb_manual,
+                         self.cb_same_amount, self.cb_preset_amount)
+            try:
+                self.preset_entry.config(state=(tk.DISABLED if des else tk.NORMAL))
+            except Exception:
+                pass
             # V2.1.0：没勾「启用信息脱敏」时，两种方式一律置灰、且不预选
             mode_state = tk.NORMAL if des else tk.DISABLED
             for rb in (getattr(self, "rb_pwd", None), getattr(self, "rb_book", None)):
@@ -4149,10 +4337,22 @@ class App:
             "先选一种，再点「选择文件」。（两种只能选一种）")
         return False
 
+    def _validate_amount_sheet_options(self):
+        """预设金额流水勾了但没填金额：先拦下来。"""
+        if self.enable_preset_amount_sheet.get() and not parse_preset_amounts(self.preset_amounts_text.get()):
+            messagebox.showwarning(
+                "预设金额没填",
+                "已经勾选「生成预设金额流水表」，但金额框里没有有效的数字。\n"
+                "请输入金额（如 388、588、998），或者取消勾选后再处理。")
+            return False
+        return True
+
     def select_files(self):
         if self.processing:
             return
         if not self._require_desens_mode():
+            return
+        if not self._validate_amount_sheet_options():
             return
         file_paths = filedialog.askopenfilenames(
             title="选择要修复的文件（可多选）",
@@ -4249,6 +4449,9 @@ class App:
             set_desens_randomize(self.randomize_mode.get())
             set_desens_rounds(self.fpe_rounds.get())
             set_desens_include_header(self.mask_header.get())
+            set_same_amount_sheet(self.enable_same_amount_sheet.get())
+            set_preset_amount_sheet(self.enable_preset_amount_sheet.get())
+            set_preset_amounts(parse_preset_amounts(self.preset_amounts_text.get()))
         except Exception:
             pass
         if (self.enable_desensitize.get() and self.desens_mode.get() != "book"
